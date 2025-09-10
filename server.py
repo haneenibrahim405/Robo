@@ -341,7 +341,7 @@ def upload_image(request):
                     });
                     ctx.stroke();
                 }
-                // --- End: Corrected Drawing Logic for individual strokes ---
+       
 
             });
         </script>
