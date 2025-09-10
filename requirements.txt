@@ -1,4 +1,0 @@
-Django
-opencv-python
-numpy
-gunicorn

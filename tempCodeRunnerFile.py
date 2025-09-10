@@ -10,28 +10,30 @@ from django.views.decorators.csrf import csrf_exempt
 from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
 import logging
-import json
+import uuid 
 
-# إعدادات التسجيل
-logging.basicConfig(level=logging.INFO)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-# --- إعدادات Django ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 if not settings.configured:
     settings.configure(
         DEBUG=True,
-        SECRET_KEY="ziggy-secret-key",
+        SECRET_KEY="ziggy-secret-key-change-this-in-production",
         ROOT_URLCONF=__name__,
-        ALLOWED_HOSTS=["*"],
+        ALLOWED_HOSTS=["*", "127.0.0.1", "localhost"],
         INSTALLED_APPS=[
             "django.contrib.contenttypes",
         ],
         MIDDLEWARE=[
-            'django.middleware.common.CommonMiddleware',
+            "django.middleware.common.CommonMiddleware",
+            "django.middleware.csrf.CsrfViewMiddleware",
+            "django.middleware.clickjacking.XFrameOptionsMiddleware",
         ],
-        CORS_ALLOW_ALL_ORIGINS=True,  # السماح لجميع المصادر (لتطوير فقط)
+        CORS_ALLOW_ALL_ORIGINS=True,
+        CORS_ALLOW_METHODS=["POST"],
         MEDIA_URL="/media/",
         MEDIA_ROOT=os.path.join(BASE_DIR, "media"),
         STATIC_URL="/static/",
@@ -39,141 +41,180 @@ if not settings.configured:
 
 django.setup()
 
-# --- دالة لمعالجة الصورة وتحويلها لإحداثيات ---
-def process_image(file_path, paper_w=210, paper_h=297):
+
+def process_image(file_path, paper_w_mm=210, paper_h_mm=297, debug=False):
+    """
+    Process image into fine, clean strokes scaled to paper dimensions.
+    If debug=True, saves intermediate images (gray, thresh, edges, contours).
+    """
     try:
         img = cv2.imread(file_path)
         if img is None:
             logger.error(f"Failed to read image: {file_path}")
             return []
 
-        h, w = img.shape[:2]
-        logger.info(f"Image dimensions: {w}x{h}")
+        h_px, w_px = img.shape[:2]
+        logger.info(f"Image dimensions (pixels): {w_px}x{h_px}")
 
-        # تحويل لصورة رمادية + استخراج الحواف
+        # --- Preprocessing ---
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        
-        # تحسين الصورة قبل استخراج الحواف
-        gray = cv2.GaussianBlur(gray, (5, 5), 0)
-        
-        edges = cv2.Canny(gray, 50, 150)
 
-        # استخراج الكونتورز
+        # Histogram equalization (better contrast)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        gray = clahe.apply(gray)
+
+        # Noise reduction
+        gray = cv2.bilateralFilter(gray, 9, 75, 75)
+
+        # Adaptive threshold
+        thresh = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 9
+        )
+
+
+        kernel = np.ones((3, 3), np.uint8)
+        thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+        # Edge detection
+        edges = cv2.Canny(thresh, 50, 150)
+
         contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        logger.info(f"Found {len(contours)} contours")
+        logger.info(f"Found {len(contours)} raw contours.")
 
-        strokes = []
-        for i, cnt in enumerate(contours):
-            if cv2.contourArea(cnt) < 10:  # تجاهل الكونتورز الصغيرة
+        processed_strokes = []
+        for cnt in contours:
+            if cv2.contourArea(cnt) < 10:
                 continue
-                
-            stroke = []
-            for p in cnt:
-                x, y = p[0]
-                X = (x / w) * paper_w  # مابينج على عرض الورقة
-                Y = (y / h) * paper_h  # مابينج على طول الورقة
-                stroke.append([round(X, 2), round(Y, 2)])
-            
-            if len(stroke) > 2:  # تجاهل الكونتورز القليلة النقاط
-                strokes.append(stroke)
 
-        logger.info(f"Processed {len(strokes)} strokes")
-        return strokes
-        
+            stroke = []
+            for p in cnt:   
+                x_px, y_px = p[0]
+                X_mm = (x_px / w_px) * paper_w_mm
+                Y_mm = (y_px / h_px) * paper_h_mm
+                stroke.append([round(X_mm, 2), round(Y_mm, 2)])
+
+            if len(stroke) >= 2:
+                processed_strokes.append(stroke)
+
+
+        logger.info(f"Extracted {len(processed_strokes)} refined strokes.")
+
+            
+
+        # --- Debug Visualization ---
+        if debug:
+            debug_dir = os.path.join(settings.MEDIA_ROOT, "debug")
+            os.makedirs(debug_dir, exist_ok=True)
+            base_name = os.path.splitext(os.path.basename(file_path))[0]
+
+            cv2.imwrite(os.path.join(debug_dir, f"{base_name}_gray.jpg"), gray)
+            cv2.imwrite(os.path.join(debug_dir, f"{base_name}_thresh.jpg"), thresh)
+            cv2.imwrite(os.path.join(debug_dir, f"{base_name}_edges.jpg"), edges)
+
+            debug_contours = img.copy()
+            cv2.drawContours(debug_contours, contours, -1, (0, 255, 0), 2)
+            cv2.imwrite(os.path.join(debug_dir, f"{base_name}_contours.jpg"), debug_contours)
+
+            logger.info(f"Debug images saved to {debug_dir}")
+
+        return processed_strokes
+
     except Exception as e:
-        logger.error(f"Error processing image: {str(e)}")
+        logger.error(f"Error processing image '{file_path}': {str(e)}", exc_info=True)
         return []
 
-# --- API لرفع الصور ---
+
 @csrf_exempt
 def upload_image(request):
+    """
+    API endpoint to upload an image, process it, and return coordinate data.
+    """
     if request.method == "GET":
-        # عرض صفحة توضيحية لطلبات GET
         html_content = """
         <!DOCTYPE html>
         <html>
-        <head>
-            <title>Ziggy Bot Upload API</title>
-            <style>
-                body { font-family: Arial, sans-serif; margin: 40px; }
-                .container { max-width: 800px; margin: 0 auto; }
-                .code { background: #f4f4f4; padding: 10px; border-radius: 5px; }
-            </style>
-        </head>
+        <head><title>Ziggy Bot Upload API</title></head>
         <body>
-            <div class="container">
-                <h1>Ziggy Bot Upload API</h1>
-                <p>This endpoint accepts POST requests with image files for processing.</p>
-                
-                <h2>Usage:</h2>
-                <div class="code">
-                    POST /upload/<br>
-                    Content-Type: multipart/form-data<br>
-                    Body: image file (form field name: "image")
-                </div>
-                
-                <h2>Response:</h2>
-                <div class="code">
-                    {<br>
-                    &nbsp;&nbsp;"message": "Image processed successfully",<br>
-                    &nbsp;&nbsp;"strokes": [[[x1, y1], [x2, y2], ...], ...],<br>
-                    &nbsp;&nbsp;"stroke_count": 5<br>
-                    }
-                </div>
-                
-                <p>For testing, you can use tools like Postman or curl to send POST requests.</p>
-            </div>
+            <h1>Ziggy Bot Upload API</h1>
+            <p>Send a POST request with 'image' file to process it.</p>
+            <p>Example: <code>curl -X POST -F "image=@/path/to/image.jpg" http://127.0.0.1:8000/upload/</code></p>
         </body>
         </html>
         """
         return HttpResponse(html_content)
-    
+
     elif request.method == "POST":
         if not request.FILES.get("image"):
-            return JsonResponse({"error": "No image file provided"}, status=400)
-            
+            return JsonResponse({"error": "No image file provided."}, status=400)
+
         try:
             file_obj = request.FILES["image"]
-            logger.info(f"Received file: {file_obj.name}")
+            ext = os.path.splitext(file_obj.name)[1]
+            unique_filename = f"{uuid.uuid4()}{ext}"
 
-            # إنشاء مجلد التحميلات إذا لم يكن موجوداً
             upload_dir = os.path.join(settings.MEDIA_ROOT, "uploads")
             os.makedirs(upload_dir, exist_ok=True)
-            
-            # حفظ الصورة
-            file_path = default_storage.save(f"uploads/{file_obj.name}", ContentFile(file_obj.read()))
-            abs_path = os.path.join(settings.MEDIA_ROOT, file_path)
-            
-            logger.info(f"Image saved: {abs_path}")
 
-            # معالجة الصورة
-            strokes = process_image(abs_path)
+            file_path_relative = f"uploads/{unique_filename}"
+            abs_path = default_storage.save(file_path_relative, ContentFile(file_obj.read()))
+            full_abs_path = os.path.join(settings.MEDIA_ROOT, abs_path)
 
-            return JsonResponse({
-                "message": "Image processed successfully", 
-                "strokes": strokes,
-                "stroke_count": len(strokes)
-            }, safe=False)
-            
+            logger.info(f"Image saved temporarily at: {full_abs_path}")
+
+
+            strokes = process_image(full_abs_path, debug=True)
+
+            # --- Clean up temp file ---
+            try:
+                os.remove(full_abs_path)
+            except OSError:
+                pass
+
+            if not strokes:
+                return JsonResponse(
+                    {
+                        "message": "Image processed, but no valid strokes found.",
+                        "strokes": [],
+                        "stroke_count": 0,
+                    }
+                )
+
+            return JsonResponse(
+                {"message": "Image processed successfully", "strokes": strokes, "stroke_count": len(strokes)},
+                safe=False,
+            )
+
         except Exception as e:
-            logger.error(f"Error in upload_image: {str(e)}")
-            return JsonResponse({"error": f"Server error: {str(e)}"}, status=500)
-    
+            logger.error(f"Error in upload_image: {str(e)}", exc_info=True)
+            return JsonResponse({"error": f"Internal server error: {str(e)}"}, status=500)
+
     else:
-        return JsonResponse({"error": "Method not allowed"}, status=405)
+        return JsonResponse({"error": f"HTTP method '{request.method}' not allowed."}, status=405)
+
 
 # --- URLS ---
 urlpatterns = [
     path("upload/", upload_image),
 ]
 
-# --- Runserver ---
 if __name__ == "__main__":
     os.makedirs(settings.MEDIA_ROOT, exist_ok=True)
     os.makedirs(os.path.join(settings.MEDIA_ROOT, "uploads"), exist_ok=True)
-    
-    print("Starting server on http://0.0.0.0:8000")
-    print("Upload endpoint: http://0.0.0.0:8000/upload/")
-    print("Open the above URL in a browser to see API documentation")
-    
-    execute_from_command_line(["manage.py", "runserver", "0.0.0.0:8000"])
+
+    print("=" * 70)
+    print("🚀 Ziggy Bot Server Starting...")
+    print("=" * 70)
+
+    try:
+        import socket
+
+        hostname = socket.gethostname()
+        local_ip = socket.gethostbyname(hostname)
+        print(f"    - http://{local_ip}:8000/upload/")
+    except Exception:
+        print("Could not determine local IP.")
+
+    try:
+        execute_from_command_line(["manage.py", "runserver", "0.0.0.0:8000"])
+    except KeyboardInterrupt:
+        print("\nServer stopped by user.")
